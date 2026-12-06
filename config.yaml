@@ -17,6 +17,7 @@ generator:
     seed: 42
   engine:
     dtype: bfloat16
+    quantization: fp8_per_tensor
     enforce_eager: true
     generation_config: vllm
     logprobs_mode: processed_logprobs

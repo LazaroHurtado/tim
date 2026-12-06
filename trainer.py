@@ -45,6 +45,7 @@ def get_rewards(rollouts):
         pred = final_answer(rollout["text"])
         if golden is None:
             raise ValueError("GSM8K reference answer must end with #### <number>.")
+        
         reward = 0.0
         if not rollout["truncated"] and pred is not None:
             reward = 1.0 if pred == golden else 0.1 # tiny reward for formatting
@@ -55,7 +56,7 @@ def get_rewards(rollouts):
 
 @ray.remote(num_gpus=1, num_cpus=2)
 class Trainer:
-    def __init__(self, model_path, learning_rate):
+    def __init__(self, model_path, config):
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path,
             dtype=torch.float32,
@@ -64,8 +65,10 @@ class Trainer:
         self.model.train()
 
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=learning_rate, weight_decay=0.0
+            self.model.parameters(), lr=config.learning_rate, weight_decay=0.0
         )
+
+        self.config = config
         self.updates = 0
         self.transfer = None
 
@@ -82,14 +85,37 @@ class Trainer:
             source=ModuleSource(self.model),
         )
 
+
     def step(self, rollouts, group_size):
         if self.transfer is None:
             raise RuntimeError("Connect the trainer to the generator before training.")
         rewards = get_rewards(rollouts)
         group_advantages = advantages(rewards, group_size)
 
-        self.optimizer.zero_grad(set_to_none=True)
 
+        losses, grad_norm, logprob_diff, scores, updated = self.update_weights(
+            rollouts, group_advantages
+        )
+        metrics = self.compute_metrics(
+            rollouts,
+            rewards,
+            losses,
+            grad_norm,
+            logprob_diff,
+            scores,
+            updated,
+        )
+
+        if updated:
+            with torch.no_grad():
+                self.transfer.send_weights()
+
+        return metrics
+
+
+    def update_weights(self, rollouts, group_advantages):
+        self.optimizer.zero_grad(set_to_none=True)
+        
         logprob_diff, scores, losses = [], [], []
         for rollout, advantage in zip(rollouts, group_advantages, strict=True):
             input_len = len(rollout["prompt"])
@@ -118,7 +144,7 @@ class Trainer:
 
                 loss = (
                     -advantage.to("cuda")
-                    * (weights * trainer_logprobs).mean()
+                    * (trainer_logprobs).mean()
                     / len(rollouts)
                 )
 
@@ -145,40 +171,35 @@ class Trainer:
             self.optimizer.step()
             self.updates += 1
 
-        logprob_diff = torch.cat(logprob_diff)
-        p50, p90, p99 = torch.quantile(
-            logprob_diff, torch.tensor([0.5, 0.9, 0.99])
-        ).tolist()
+        return losses, grad_norm, logprob_diff, scores, updated
 
-        metrics = self.compute_metrics(
-            rollouts,
-            rewards,
-            loss=sum(losses),
-            grad_norm=grad_norm,
-            updates=self.updates,
-            updated=int(updated),
-            **{
-                "logprob/trainer": torch.cat(scores).mean().item(),
-                "mismatch/mean": logprob_diff.mean().item(),
-                "mismatch/p50": p50,
-                "mismatch/p90": p90,
-                "mismatch/p99": p99,
-                "mismatch/max": logprob_diff.max().item(),
-            },
-        )
-
-        if updated:
-            with torch.no_grad():
-                self.transfer.send_weights()
-
-        return metrics
 
     def close(self):
         if self.transfer is not None:
             self.transfer.shutdown()
 
-    def compute_metrics(self, rollouts, rewards, **kwargs):
-        metrics = {"reward": sum(rewards) / len(rewards), **kwargs}
+
+    def compute_metrics(self, rollouts, rewards, losses, grad_norm, logprob_diff, scores, updated):
+        logprob_diff = torch.cat(logprob_diff)
+        scores = torch.cat(scores)
+
+        p50, p90, p99 = torch.quantile(
+            logprob_diff, torch.tensor([0.5, 0.9, 0.99])
+        ).tolist()
+        
+        metrics = {
+            "reward": sum(rewards) / len(rewards),
+            "loss": sum(losses),
+            "grad_norm": grad_norm,
+            "updates": self.updates,
+            "updated": int(updated),
+            "logprob/trainer": scores.mean().item(),
+            "mismatch/mean": logprob_diff.mean().item(),
+            "mismatch/p50": p50,
+            "mismatch/p90": p90,
+            "mismatch/p99": p99,
+            "mismatch/max": logprob_diff.max().item(),
+        }
 
         metrics["completion/truncated_fraction"] = sum(
             rollout["truncated"] for rollout in rollouts
